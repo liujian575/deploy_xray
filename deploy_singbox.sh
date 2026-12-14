@@ -24,7 +24,7 @@
 # Optional overrides via environment (skip the prompts / change defaults):
 #   VPS_HOST=<ip or hostname>   SSHPASS=<password> (empty = SSH key auth)
 #   VPS_USER=root  VPS_SSH_PORT=22
-#   SING_BOX_VERSION=1.14.4
+#   SING_BOX_VERSION=1.14.9
 #   REALITY_SNI=www.apple.com   # real TLS 1.3 site used by REALITY and ShadowTLS
 #   CERT_SNI=www.bing.com       # name in the self-signed cert (anytls/trojan/hy2/tuic)
 #   HY2_HOP=                    # empty disables Hysteria2 port hopping
@@ -48,7 +48,7 @@ set -euo pipefail
 VPS_HOST="${VPS_HOST:-}"
 VPS_USER="${VPS_USER:-root}"
 VPS_SSH_PORT="${VPS_SSH_PORT:-22}"
-SING_BOX_VERSION="${SING_BOX_VERSION:-1.14.4}"
+SING_BOX_VERSION="${SING_BOX_VERSION:-1.14.9}"
 PROTOCOLS="${PROTOCOLS:-vless-reality,anytls,trojan,shadowtls,hysteria2,tuic}"
 REALITY_SNI="${REALITY_SNI:-www.apple.com}"
 CERT_SNI="${CERT_SNI:-www.bing.com}"
