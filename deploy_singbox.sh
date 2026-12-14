@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deploy sing-box with several proxy protocols to a remote VPS over SSH,
 # self-test every protocol on the VPS, then write a Clash Verge (mihomo)
-# profile with one node per protocol plus an auto-select group.
+# profile and a sing-box client config, each with one node per protocol plus
+# an auto-select group.
 #
 # Usage (run on your local machine):
 #   ./deploy_singbox.sh         # asks for the VPS IP and root password
@@ -29,10 +30,12 @@
 #   CERT_SNI=www.bing.com       # name in the self-signed cert (anytls/trojan/hy2/tuic)
 #   HY2_HOP=                    # empty disables Hysteria2 port hopping
 #   OUT_FILE=./clash-singbox-<host>.yaml
+#   SB_OUT_FILE=./singbox-client-<host>.json
 #   SUBSCRIPTION=1  SUB_PORT=2096   # HTTPS subscription server on the VPS (0 = off)
 #
-# Subscription: the VPS serves the generated profile at a secret URL
+# Subscription: the VPS serves the generated profiles at a secret URL
 #   https://<host>:2096/<token>/clash   (Clash Verge / mihomo profile)
+#   https://<host>:2096/<token>/singbox (sing-box client config, sing-box >= 1.14)
 #   https://<host>:2096/<token>/v2ray   (base64 share links: v2rayN, NekoBox, ...)
 # The token is kept in client.env, so the URL survives re-runs, and every
 # re-run refreshes what it serves. The cert is self-signed: in Clash Verge
@@ -66,7 +69,7 @@ SUB_PORT="${SUB_PORT:-2096}"
 ALL_PROTOCOLS="vless-reality anytls trojan shadowtls hysteria2 tuic ss"
 
 STEP=0
-TOTAL=6
+TOTAL=7
 step() { STEP=$((STEP + 1)); printf '\n\033[1;32m==> [%d/%d] %s\033[0m\n' "$STEP" "$TOTAL" "$*"; }
 info() { printf '    %s\n' "$*"; }
 die()  { printf '\n\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -130,6 +133,7 @@ if [ -z "${SSHPASS+x}" ]; then
     echo
 fi
 OUT_FILE="${OUT_FILE:-./clash-singbox-${VPS_HOST}.yaml}"
+SB_OUT_FILE="${SB_OUT_FILE:-./singbox-client-${VPS_HOST}.json}"
 SSH_OPTS=(-p "$VPS_SSH_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15
           -o ServerAliveInterval=15)
 if [ -n "$SSHPASS" ]; then
@@ -483,8 +487,9 @@ rinfo "sing-box.service is active, listening:"
 ss -H -lntup 2>/dev/null | grep '"sing-box"' | awk '{printf "             %-4s %s\n", $1, $5}'
 
 if [ "$SUBSCRIPTION" = 1 ]; then
-    # Tiny HTTPS server for the subscription. Only /<token>/clash and
-    # /<token>/v2ray answer; anything else gets an nginx-style 404. The files
+    # Tiny HTTPS server for the subscription. Only /<token>/clash,
+    # /<token>/singbox and /<token>/v2ray answer; anything else gets an
+    # nginx-style 404. The files
     # in $ETC/sub/ are uploaded by the local half of deploy_singbox.sh.
     cat > "$ETC/sub_server.py" <<'PYEOF'
 #!/usr/bin/env python3
@@ -497,6 +502,7 @@ DIR = os.environ.get("SUB_DIR", "/etc/sing-box/sub")
 NAME = os.environ.get("SUB_NAME", "sing-box")
 FILES = {
     "clash": ("clash.yaml", "text/yaml; charset=utf-8", ".yaml"),
+    "singbox": ("singbox.json", "application/json; charset=utf-8", ".json"),
     "v2ray": ("v2ray.txt", "text/plain; charset=utf-8", ".txt"),
 }
 NOT_FOUND = (b"<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n"
@@ -841,6 +847,121 @@ EOF
 info "saved $(cd "$(dirname "$OUT_FILE")" && pwd)/$(basename "$OUT_FILE")"
 
 # --------------------------------------------------------------------------
+step "Writing sing-box client config to ${SB_OUT_FILE}"
+# The same nodes in sing-box's own format. Needs a sing-box client >= 1.14
+# (http_clients, which replaces the rule-set download_detour deprecated in
+# 1.14 and removed in 1.16).
+SB_TAGS=(); SB_OUTS=()
+sbadd() { SB_TAGS+=("$1"); SB_OUTS+=("$2"); }
+SB_TLS="\"enabled\": true, \"server_name\": \"$CERT_SNI\", \"insecure\": true"
+SB_UTLS="\"utls\": { \"enabled\": true, \"fingerprint\": \"chrome\" }"
+has hysteria2 && sbadd "hy2-$H" "{
+      \"type\": \"hysteria2\", \"tag\": \"hy2-$H\", \"server\": \"$H\", \"server_port\": $HY2_PORT,$(
+      [ -n "$HOP_LO" ] && printf '\n      "server_ports": [ "%s:%s" ], "hop_interval": "30s",' "$HOP_LO" "$HOP_HI")
+      \"password\": \"$HY2_PASSWORD\",
+      \"tls\": { $SB_TLS, \"alpn\": [ \"h3\" ] }
+    }"
+has tuic && sbadd "tuic-$H" "{
+      \"type\": \"tuic\", \"tag\": \"tuic-$H\", \"server\": \"$H\", \"server_port\": $TUIC_PORT,
+      \"uuid\": \"$TUIC_UUID\", \"password\": \"$TUIC_PASSWORD\",
+      \"congestion_control\": \"bbr\", \"udp_relay_mode\": \"native\",
+      \"tls\": { $SB_TLS, \"alpn\": [ \"h3\" ] }
+    }"
+has vless-reality && sbadd "vless-reality-$H" "{
+      \"type\": \"vless\", \"tag\": \"vless-reality-$H\", \"server\": \"$H\", \"server_port\": $VLESS_PORT,
+      \"uuid\": \"$VLESS_UUID\", \"flow\": \"xtls-rprx-vision\",
+      \"tls\": { \"enabled\": true, \"server_name\": \"$REALITY_SNI\", $SB_UTLS,
+        \"reality\": { \"enabled\": true, \"public_key\": \"$REALITY_PUBLIC_KEY\", \"short_id\": \"$REALITY_SHORT_ID\" } }
+    }"
+has anytls && sbadd "anytls-$H" "{
+      \"type\": \"anytls\", \"tag\": \"anytls-$H\", \"server\": \"$H\", \"server_port\": $ANYTLS_PORT,
+      \"password\": \"$ANYTLS_PASSWORD\",
+      \"tls\": { $SB_TLS, $SB_UTLS }
+    }"
+# ShadowTLS: Shadowsocks-2022 rides inside a ShadowTLS v3 connection (detour).
+has shadowtls && sbadd "shadowtls-$H" "{
+      \"type\": \"shadowsocks\", \"tag\": \"shadowtls-$H\", \"detour\": \"shadowtls-wrap-$H\",
+      \"method\": \"2022-blake3-aes-128-gcm\", \"password\": \"$SS_PASSWORD\",
+      \"udp_over_tcp\": { \"enabled\": true, \"version\": 2 }
+    },
+    {
+      \"type\": \"shadowtls\", \"tag\": \"shadowtls-wrap-$H\", \"server\": \"$H\", \"server_port\": $SHADOWTLS_PORT,
+      \"version\": 3, \"password\": \"$SHADOWTLS_PASSWORD\",
+      \"tls\": { \"enabled\": true, \"server_name\": \"$REALITY_SNI\", $SB_UTLS }
+    }"
+has trojan && sbadd "trojan-$H" "{
+      \"type\": \"trojan\", \"tag\": \"trojan-$H\", \"server\": \"$H\", \"server_port\": $TROJAN_PORT,
+      \"password\": \"$TROJAN_PASSWORD\",
+      \"tls\": { $SB_TLS, $SB_UTLS }
+    }"
+has ss && sbadd "ss-$H" "{
+      \"type\": \"shadowsocks\", \"tag\": \"ss-$H\", \"server\": \"$H\", \"server_port\": $SS_PORT,
+      \"method\": \"2022-blake3-aes-128-gcm\", \"password\": \"$SS_PASSWORD\"
+    }"
+sb_tags() { local o="" t; for t in "$@"; do o+="${o:+, }\"$t\""; done; printf '%s' "$o"; }
+sb_outs() { local o="" t; for t in "${SB_OUTS[@]}"; do o+="${o:+,$'\n'    }$t"; done; printf '%s' "$o"; }
+
+# Same behaviour as the Clash profile: China and private addresses go direct,
+# everything else through "proxy", which defaults to the fastest working node.
+cat > "$SB_OUT_FILE" <<EOF
+{
+  "log": { "level": "info", "timestamp": true },
+  "dns": {
+    "servers": [
+      { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": "proxy" },
+      { "type": "https", "tag": "dns-cn", "server": "223.5.5.5" }
+    ],
+    "rules": [
+      { "rule_set": "geosite-cn", "server": "dns-cn" }
+    ],
+    "final": "dns-remote",
+    "strategy": "ipv4_only"
+  },
+  "http_clients": [
+    { "tag": "via-proxy", "detour": "proxy" }
+  ],
+  "inbounds": [
+    { "type": "tun", "tag": "tun-in", "address": [ "172.19.0.1/30" ],
+      "auto_route": true, "strict_route": true },
+    { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }
+  ],
+  "outbounds": [
+    { "type": "selector", "tag": "proxy", "default": "auto",
+      "outbounds": [ "auto", $(sb_tags "${SB_TAGS[@]}"), "direct" ] },
+    { "type": "urltest", "tag": "auto", "url": "https://www.gstatic.com/generate_204",
+      "interval": "5m", "tolerance": 50,
+      "outbounds": [ $(sb_tags "${SB_TAGS[@]}") ] },
+    $(sb_outs),
+    { "type": "direct", "tag": "direct" }
+  ],
+  "route": {
+    "rules": [
+      { "action": "sniff" },
+      { "protocol": "dns", "action": "hijack-dns" },
+      { "ip_is_private": true, "outbound": "direct" },
+      { "rule_set": [ "geosite-cn", "geoip-cn" ], "outbound": "direct" }
+    ],
+    "rule_set": [
+      { "type": "remote", "tag": "geosite-cn", "format": "binary",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs" },
+      { "type": "remote", "tag": "geoip-cn", "format": "binary",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs" }
+    ],
+    "final": "proxy",
+    "auto_detect_interface": true,
+    "default_domain_resolver": "dns-cn",
+    "default_http_client": "via-proxy"
+  },
+  "experimental": { "cache_file": { "enabled": true } }
+}
+EOF
+# Validate with the sing-box binary on the VPS (this machine may not have one).
+SB_CHECK="$("${SSH_CMD[@]}" "${VPS_USER}@${VPS_HOST}" \
+    't="$(mktemp --suffix=.json)"; cat >"$t"; /usr/local/bin/sing-box check -c "$t" 2>&1; r=$?; rm -f "$t"; exit $r' \
+    <"$SB_OUT_FILE")" || die "the sing-box client config failed 'sing-box check': $SB_CHECK"
+info "saved $(cd "$(dirname "$SB_OUT_FILE")" && pwd)/$(basename "$SB_OUT_FILE") (passed 'sing-box check')"
+
+# --------------------------------------------------------------------------
 urlenc() { local s="$1" o="" c i; for ((i = 0; i < ${#s}; i++)); do c="${s:i:1}"
     case "$c" in [A-Za-z0-9._~-]) o+="$c" ;; *) o+="$(printf '%%%02X' "'$c")" ;; esac; done; printf '%s' "$o"; }
 LINKS=()
@@ -861,15 +982,17 @@ if [ "$SUBSCRIPTION" = 1 ]; then
     }
     V2RAY_FILE="$(mktemp)"
     printf '%s\n' "${LINKS[@]}" | base64 | tr -d '\n' >"$V2RAY_FILE"
-    upload "$OUT_FILE" clash.yaml && upload "$V2RAY_FILE" v2ray.txt ||
+    upload "$OUT_FILE" clash.yaml && upload "$SB_OUT_FILE" singbox.json &&
+        upload "$V2RAY_FILE" v2ray.txt ||
         { rm -f "$V2RAY_FILE"; die "uploading the subscription files failed"; }
     rm -f "$V2RAY_FILE"
     # Check on the VPS itself (always possible) and from here (may be blocked).
     ON_VPS="$("${SSH_CMD[@]}" "${VPS_USER}@${VPS_HOST}" \
-        "curl -sk -m 10 -o /dev/null -w '%{http_code}' https://127.0.0.1:${SUB_PORT}/${SUB_TOKEN}/clash;
-         printf ' '; curl -sk -m 10 -o /dev/null -w '%{http_code}' https://127.0.0.1:${SUB_PORT}/wrong/clash" || true)"
-    [ "$ON_VPS" = "200 404" ] || die "subscription self-check on the VPS failed (got '$ON_VPS', want '200 404')"
-    info "on the VPS: subscription 200, wrong path 404"
+        "for p in ${SUB_TOKEN}/clash ${SUB_TOKEN}/singbox wrong/clash; do
+             curl -sk -m 10 -o /dev/null -w '%{http_code} ' https://127.0.0.1:${SUB_PORT}/\$p; done" || true)"
+    [ "$ON_VPS" = "200 200 404 " ] ||
+        die "subscription self-check on the VPS failed (got '$ON_VPS', want '200 200 404')"
+    info "on the VPS: clash 200, singbox 200, wrong path 404"
     FROM_HERE="$(curl -sk -m 10 -o /dev/null -w '%{http_code}' "${SUB_BASE}/clash" || true)"
     if [ "$FROM_HERE" = 200 ]; then
         info "from here: ${SUB_BASE%/*}/<token>/clash -> 200"
@@ -889,6 +1012,7 @@ if [ "$SUBSCRIPTION" = 1 ]; then
 
 Subscription URLs (keep them secret -- they contain every credential):
   Clash Verge / mihomo : ${SUB_BASE}/clash
+  sing-box (>= 1.14)   : ${SUB_BASE}/singbox
   v2rayN / NekoBox     : ${SUB_BASE}/v2ray
 
 Import the subscription into Clash Verge (Rev):
@@ -906,10 +1030,19 @@ Or import the file instead:
   then click the profile to activate it and turn on System Proxy.
   Keep the mode on "Rule" so Chinese sites go DIRECT, not through the VPS.
 
+sing-box client (sing-box >= 1.14: the SFA / SFI / SFM apps or the CLI):
+  file: ${SB_OUT_FILE}$( [ "$SUBSCRIPTION" = 1 ] && printf '\n  or remote profile URL: %s/singbox' "$SUB_BASE")
+  Apps: Profiles -> New Profile -> Import (file) or Remote (URL). If the app
+    refuses the remote URL's self-signed certificate, import the file.
+  CLI:  sudo sing-box run -c ${SB_OUT_FILE}
+  It routes the whole system through a TUN interface (needs root/admin) and
+  also offers an HTTP+SOCKS proxy on 127.0.0.1:2080. China sites go direct;
+  the "proxy" selector defaults to "auto", the fastest working node.
+
 Share links (v2rayN / NekoBox / Shadowrocket / sing-box clients):
 EOF
 for l in "${LINKS[@]}"; do printf '  %s\n' "$l"; done
-has shadowtls && echo "  (ShadowTLS has no standard share link; use the Clash profile.)"
+has shadowtls && echo "  (ShadowTLS has no standard share link; use the Clash or sing-box profile.)"
 echo
 echo "If the VPS provider has its own firewall (e.g. Vultr Firewall group, AWS security group),"
 echo "allow the ports above there too, including udp ${HOP_LO:+${HOP_LO}-${HOP_HI}, }${HY2_PORT}/${TUIC_PORT}$( [ "$SUBSCRIPTION" = 1 ] && printf ' and tcp %s (subscription)' "$SUB_PORT")."
